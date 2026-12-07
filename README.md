@@ -2,6 +2,32 @@
 
 A quantum-safe Bitcoin transaction scheme using only existing consensus rules.
 
+**Pipeline limitation:** the current `pipeline/qsb_pipeline.py` spending template has one
+input and zero outputs. Bitcoin Core rejects that layout with `bad-txns-vout-empty`,
+independently of script results. `fund`, `export`, and `assemble` now exit 2 before
+reading state or creating artifacts unless explicitly given `--research-invalid-template`.
+That option is for local research only; it does not make the transaction valid. The
+assembler no longer prints broadcast instructions and marks its solution JSON as
+consensus-invalid. A valid layout must preserve the SIGHASH_SINGLE out-of-range
+condition while having at least one output, and requires corresponding changes to
+input indexing, funding, GPU preimages, and assembly. The separate public signed
+transaction fixture already has two inputs and one output; it is not produced by
+this zero-output template.
+
+**Historical fixture limitation:** the published `transactions/qsb_funding_signed.hex`
+output 0 contains an older locking script. At byte offset 4773 its first-round
+`OP_ROLL` consumes the number 301, although 302 constants were pushed above the
+witness. It therefore selects a fixed 20-byte commitment; `OP_MIN` at offset
+4777 cannot parse that as a Script number (maximum 4 bytes). This failure is
+independent of the supplied witness. The matching public spending fixture is
+not a valid end-to-end example and must not be used as evidence of success.
+The current model-based builder already uses the correct depth (302 for n=150,
+282 for n=140); that correction predates this tooling PR. Regression coverage
+now preserves this property, and all three local diagnostic interpreters reject
+oversized numeric operands like Core does. These checks do not repair an existing
+funding transaction's immutable output script. A new complete example requires
+a corrected funding script and freshly solved transaction-bound puzzles.
+
 📄 **Paper**: [Quantum-Safe Bitcoin Transactions Without Softforks](https://github.com/avihu28/Quantum-Safe-Bitcoin-Transactions/blob/main/paper/QSB.pdf)
 
 ## Overview
@@ -147,6 +173,36 @@ are deliberately excluded: they contain the HORS preimages and ECDSA nonces that
 constitute the spending witness. Regenerate them with `pipeline/qsb_pipeline.py`.
 
 ## Status
+
+### Local tooling checks and their limits
+
+Run `python3 pipeline/verify_tooling.py` for a JSON report. It checks demo file
+isolation, assembly failure exit codes, demo status, verifier process handling,
+and the existing CPU test. Unit tests that use controlled test doubles are
+identified in their files; those are not cryptographic validation.
+
+`python3 pipeline/qsb_pipeline.py test --json` runs an isolated small-parameter
+search demonstration. Its relaxed acceptance rule normally finds candidates
+that cannot satisfy the strict assembler. Such assembly is explicitly skipped;
+`--require-assembly` makes that skip exit with code 2. Passing this demonstration
+never means a complete QSB transaction has been validated.
+
+To run the existing Core script-input check, build `verifier/` and set
+`QSB_VERIFY` to the `qsb_verify` executable, or place it on PATH. The test also
+checks `verifier/target/release/qsb_verify`. It exits 77 when the default
+dependency is unavailable, and 1 on configuration errors or rejected results.
+`python3 pipeline/verify_tooling.py --require-core` exits 2 if that check is
+skipped. A failure in any executed check exits 1.
+
+The Core test replaces three puzzle checks and verifies one script input; it
+does not validate a complete unmodified QSB transaction, all its inputs, its
+UTXO linkage, relay eligibility, or post-quantum security. The JSON report
+keeps full QSB validation marked as not run. No network or wallet operations
+are needed for these local checks.
+
+The demo temporarily changes the process working directory and random-byte
+source. They are restored even on exceptions, but `cmd_test` is intended for
+the single-process CLI, not concurrent in-process use.
 
 This is a work in progress. The current implementation covers:
 

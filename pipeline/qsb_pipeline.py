@@ -23,7 +23,7 @@ Usage:
   python3 qsb_pipeline.py setup [--seed SEED] [--config A]
   python3 qsb_pipeline.py export --funding-txid <txid> --funding-vout <n> --funding-value <sats> --dest-address <addr>
   python3 qsb_pipeline.py assemble --locktime <lt> --round1 <i0,i1,...,i8> --round2 <i0,i1,...,i8>
-  python3 qsb_pipeline.py test    # End-to-end test with easy mode
+  python3 qsb_pipeline.py test    # Isolated search demo; reports skipped checks
 """
 
 import os
@@ -33,6 +33,9 @@ import struct
 import hashlib
 import argparse
 import time
+import tempfile
+import contextlib
+import io
 from itertools import combinations
 
 # Local imports
@@ -53,12 +56,18 @@ STATE_FILE = "qsb_state.json"
 
 def puzzle_hash(pubkey_bytes, hash_mode='ripemd160', hash_choice=0):
     """Compute the puzzle hash for a compressed pubkey.
-    
+
+    This MUST match what the lock computes at the puzzle step
+    (build_pinning_script / _emit_round), because the result is the
+    sig_puzzle that OP_CHECKSIGVERIFY must accept:
+      ripemd160 -> OP_RIPEMD160 -> ripemd160(pubkey)   (not HASH160)
+      sha256    -> OP_SHA256    -> sha256(pubkey)
+
     Returns (hash_bytes, is_valid_der, hash_choice_used).
     Tries SHA256, then SHA256(SHA256) for double mode.
     """
     if hash_mode == 'ripemd160':
-        h = ripemd160(hashlib.sha256(pubkey_bytes).digest())
+        h = ripemd160(pubkey_bytes)
         return h, is_valid_der_sig(h), 0
     elif hash_mode == 'sha256':
         h = hashlib.sha256(pubkey_bytes).digest()
@@ -76,6 +85,42 @@ def puzzle_hash(pubkey_bytes, hash_mode='ripemd160', hash_choice=0):
         return h1, False, 0
     else:
         raise ValueError(f"Unknown hash_mode: {hash_mode}")
+
+
+def recover_pubkeys(r, s, z):
+    """Yield (compressed_pubkey, flag, used_r_plus_n) for every public key
+    that verifies the ECDSA signature (r, s) over z.
+
+    Consensus only checks R.x mod N == r, so R.x may be r or, when
+    r + N < P, r + N. The v16 GPU kernels accept a puzzle hit when either
+    value is on the curve (gpu_der_r_on_curve), so assembly must try both,
+    as config_a/pipeline already does. Each key is checked with
+    ecdsa_verify before it is yielded.
+    """
+    for rx in [r] + ([r + N] if r + N < P else []):
+        for flag in (0, 1):
+            pt = ecdsa_recover(rx, s, z, flag)
+            if pt and ecdsa_verify(pt, z, r, s):
+                yield compress_pubkey(pt), flag, rx != r
+
+
+def find_key_nonce(r, s, z, hash_mode):
+    """Recover key_nonce from its signature (r, s) over z.
+
+    Returns (key_nonce, sig_puzzle, flag, used_r_plus_n) for the key whose
+    puzzle hash, computed exactly as the lock computes it, is valid DER,
+    or None when no recovered key solves the puzzle for this hash_mode.
+    """
+    for kn, flag, plus_n in recover_pubkeys(r, s, z):
+        h, valid, _ = puzzle_hash(kn, hash_mode)
+        if valid:
+            return kn, h, flag, plus_n
+    return None
+
+
+def _r_label(plus_n):
+    return 'r+N' if plus_n else 'r'
+
 
 def compute_sha256_midstate(data, num_blocks):
     """Compute SHA-256 intermediate state after processing num_blocks full blocks."""
@@ -264,7 +309,20 @@ def cmd_setup(args):
 # Phase 2: Export GPU params
 # ============================================================
 
+def require_research_template(args):
+    """The current one-input/zero-output template is consensus-invalid."""
+    reason = ('The current spending template has zero outputs. Bitcoin Core rejects it '
+              'with bad-txns-vout-empty even if its scripts pass.')
+    if not getattr(args, 'research_invalid_template', False):
+        print('ERROR: ' + reason, file=sys.stderr)
+        print('Use --research-invalid-template only for local research; '
+              'do not fund or broadcast this template.', file=sys.stderr)
+        raise SystemExit(2)
+    print('RESEARCH ONLY: ' + reason, file=sys.stderr)
+
+
 def cmd_export(args):
+    require_research_template(args)
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Phase 2: Export       ║")
     print("╚══════════════════════════════════════╝")
@@ -567,6 +625,7 @@ def parse_der(sig_bytes):
 
 
 def cmd_assemble(args):
+    require_research_template(args)
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Phase 4: Assemble    ║")
     print("╚══════════════════════════════════════╝")
@@ -578,7 +637,10 @@ def cmd_assemble(args):
     t1 = state['t1s'] + state['t1b']
     t2 = state['t2s'] + state['t2b']
     hash_mode = state.get('hash_mode', 'ripemd160')
-    
+    if hash_mode not in ('ripemd160', 'sha256'):
+        print(f"  ERROR: assemble supports single-hash locks only (ripemd160, sha256); "
+              f"hash_mode={hash_mode!r} is not consensus-corrected.")
+        raise SystemExit(1)
     locktime = args.locktime
     sequence = args.sequence
     r1_indices = sorted([int(x) for x in args.round1.split(',')])
@@ -622,26 +684,17 @@ def cmd_assemble(args):
     pin_sc = find_and_delete(full_script, pin_sig)
     z_pin = tx.sighash(QSB_INPUT_INDEX, pin_sc, sighash_type=0x01)
     
-    key_nonce_pin = None
-    sig_puzzle_pin = None
-    for flag in [0, 1]:
-        pt = ecdsa_recover(pin_r, pin_s, z_pin, flag)
-        if pt:
-            kn = compress_pubkey(pt)
-            h1 = hashlib.sha256(kn).digest()
-            if is_valid_der_sig(h1):
-                key_nonce_pin = kn; sig_puzzle_pin = h1
-                print(f"    key_nonce: {b2h(kn)[:16]}... (flag={flag}, SHA-256)")
-                break
-            h2 = hashlib.sha256(h1).digest()
-            if is_valid_der_sig(h2):
-                key_nonce_pin = kn; sig_puzzle_pin = h2
-                print(f"    key_nonce: {b2h(kn)[:16]}... (flag={flag}, SHA-256²)")
-                break
-    
-    if key_nonce_pin is None:
-        print("    ERROR: could not recover pinning key_nonce!")
-        return
+    # Only accept a puzzle hash the lock actually computes: a ripemd160 lock
+    # runs OP_RIPEMD160, a sha256 lock runs a single OP_SHA256 (an
+    # SHA-256(SHA-256) "hit" is not spendable against it).
+    found = find_key_nonce(pin_r, pin_s, z_pin, hash_mode)
+    if found is None:
+        print(f"    ERROR: could not recover pinning key_nonce "
+              f"(no recovered key solves the {hash_mode} puzzle)!")
+        raise SystemExit(1)
+    key_nonce_pin, sig_puzzle_pin, flag, plus_n = found
+    print(f"    key_nonce: {b2h(key_nonce_pin)[:16]}... "
+          f"(flag={flag}, {_r_label(plus_n)}, {hash_mode})")
     
     # Step 2: Pinning — recover key_puzzle
     print("\n  [2] Pinning: recover key_puzzle")
@@ -649,7 +702,7 @@ def cmd_assemble(args):
     sp_r, sp_s = parse_der(sig_puzzle_pin)
     if sp_r is None:
         print("    ERROR: sig_puzzle not valid DER!")
-        return
+        raise SystemExit(1)
     
     sp_sighash_type = sig_puzzle_pin[-1]
     print(f"    sig_puzzle sighash_type: 0x{sp_sighash_type:02x}")
@@ -658,16 +711,15 @@ def cmd_assemble(args):
     z_puzzle_pin = tx.sighash(QSB_INPUT_INDEX, puzzle_sc, sighash_type=sp_sighash_type)
     
     key_puzzle_pin = None
-    for flag in [0, 1]:
-        pt = ecdsa_recover(sp_r, sp_s, z_puzzle_pin, flag)
-        if pt:
-            key_puzzle_pin = compress_pubkey(pt)
-            print(f"    key_puzzle: {b2h(key_puzzle_pin)[:16]}... (flag={flag})")
-            break
+    for kp, flag, plus_n in recover_pubkeys(sp_r, sp_s, z_puzzle_pin):
+        key_puzzle_pin = kp
+        print(f"    key_puzzle: {b2h(key_puzzle_pin)[:16]}... "
+              f"(flag={flag}, {_r_label(plus_n)})")
+        break
     
     if key_puzzle_pin is None:
         print("    ERROR: could not recover pinning key_puzzle!")
-        return
+        raise SystemExit(1)
     
     # Steps 3-6: Digest rounds
     round_results = []
@@ -690,43 +742,35 @@ def cmd_assemble(args):
         
         z_round = tx.sighash(QSB_INPUT_INDEX, sc, sighash_type=0x01)
         
-        key_nonce_round = None
-        sig_puzzle_round = None
-        for flag in [0, 1]:
-            pt = ecdsa_recover(r_val, s_val, z_round, flag)
-            if pt:
-                kn = compress_pubkey(pt)
-                sp, real_der, hc = puzzle_hash(kn, hash_mode)
-                if real_der:
-                    key_nonce_round = kn; sig_puzzle_round = sp
-                    print(f"    key_nonce: {b2h(kn)[:16]}... (flag={flag}, hc={hc})")
-                    break
-        
-        if key_nonce_round is None:
-            print(f"    ERROR: round {ri+1} key_nonce recovery failed!")
-            return
+        found = find_key_nonce(r_val, s_val, z_round, hash_mode)
+        if found is None:
+            print(f"    ERROR: round {ri+1} key_nonce recovery failed "
+                  f"(no recovered key solves the {hash_mode} puzzle)!")
+            raise SystemExit(1)
+        key_nonce_round, sig_puzzle_round, flag, plus_n = found
+        print(f"    key_nonce: {b2h(key_nonce_round)[:16]}... "
+              f"(flag={flag}, {_r_label(plus_n)}, {hash_mode})")
         
         print(f"\n  [{4+ri*2}] Round {ri+1}: recover key_puzzle")
         
         sp_r2, sp_s2 = parse_der(sig_puzzle_round)
         if sp_r2 is None:
             print(f"    ERROR: round {ri+1} sig_puzzle not valid DER!")
-            return
+            raise SystemExit(1)
         
         sp_ht = sig_puzzle_round[-1]
         print(f"    sig_puzzle sighash_type: 0x{sp_ht:02x}")
         puzzle_sc2 = find_and_delete(full_script, sig_puzzle_round)
         z_puzzle_round = tx.sighash(QSB_INPUT_INDEX, puzzle_sc2, sighash_type=sp_ht)
         key_puzzle_round = None
-        for flag in [0, 1]:
-            pt = ecdsa_recover(sp_r2, sp_s2, z_puzzle_round, flag)
-            if pt:
-                key_puzzle_round = compress_pubkey(pt)
-                print(f"    key_puzzle: {b2h(key_puzzle_round)[:16]}... (flag={flag})")
-                break
+        for kp, flag, plus_n in recover_pubkeys(sp_r2, sp_s2, z_puzzle_round):
+            key_puzzle_round = kp
+            print(f"    key_puzzle: {b2h(key_puzzle_round)[:16]}... "
+                  f"(flag={flag}, {_r_label(plus_n)})")
+            break
         if key_puzzle_round is None:
             print(f"    ERROR: round {ri+1} key_puzzle recovery failed!")
-            return
+            raise SystemExit(1)
 
         # Recover dummy pubkeys via the SIGHASH_SINGLE bug. Bitcoin Core's bug
         # value is 2**248 (uint256::ONE's little-endian bytes read big-endian by
@@ -739,12 +783,12 @@ def cmd_assemble(args):
             dr, ds_val = parse_der(ds_bytes)
             if dr is None:
                 print(f"    ERROR: dummy sig {idx} not valid DER!")
-                return
-            for flag in [0, 1]:
-                pt = ecdsa_recover(dr, ds_val, SIGHASH_SINGLE_BUG_Z, flag)
-                if pt:
-                    dummy_pubkeys.append(compress_pubkey(pt))
-                    break
+                raise SystemExit(1)
+            dpk = next(recover_pubkeys(dr, ds_val, SIGHASH_SINGLE_BUG_Z), None)
+            if dpk is None:
+                print(f"    ERROR: failed to recover dummy pubkey for idx {idx}!")
+                raise SystemExit(1)
+            dummy_pubkeys.append(dpk[0])
         
         signed_indices = indices[:ts]
         preimages = [h2b(state['hors_secrets'][ri][i]) for i in signed_indices]
@@ -798,6 +842,9 @@ def cmd_assemble(args):
     print(f"    Saved to qsb_raw_tx.hex")
     
     solution = {
+        'consensus_valid': False,
+        'consensus_rejection': 'bad-txns-vout-empty',
+        'research_invalid_template': True,
         'locktime': locktime,
         'sequence': sequence,
         'pin_key_nonce': b2h(key_nonce_pin),
@@ -814,11 +861,8 @@ def cmd_assemble(args):
         json.dump(solution, f, indent=2)
     print(f"    Solution saved to qsb_solution.json")
     
-    print(f"\n  ✓ Spending transaction assembled!")
-    print(f"    Submit via Slipstream:")
-    print(f"    curl -X POST https://slipstream.mara.com/api/transactions \\")
-    print(f"      -H 'Content-Type: application/json' \\")
-    print(f"      -d '{{\"tx_hex\":\"'$(cat qsb_raw_tx.hex)'\"}}'")
+    print('\n  Research artifact assembled; NOT a consensus-valid transaction.')
+    print('  Bitcoin Core rejects zero outputs (bad-txns-vout-empty). Do not broadcast.')
 
 
 # ============================================================
@@ -826,7 +870,25 @@ def cmd_assemble(args):
 # ============================================================
 
 def cmd_test(args):
-    """End-to-end test with small params and easy mode"""
+    """Run an isolated search demo, explicitly reporting verification limits."""
+    original_cwd = os.getcwd()
+    output = io.StringIO() if getattr(args, 'json', False) else sys.stdout
+    with tempfile.TemporaryDirectory(prefix='qsb-test-') as workdir:
+        try:
+            os.chdir(workdir)
+            with contextlib.redirect_stdout(output):
+                result = _cmd_test(args)
+        finally:
+            os.chdir(original_cwd)
+    if getattr(args, 'json', False):
+        print(json.dumps(result, sort_keys=True))
+    if getattr(args, 'require_assembly', False) and result['assembly'] != 'passed':
+        raise SystemExit(2)
+    return result
+
+
+def _cmd_test(args):
+    """Exercise small-parameter search without claiming consensus validation."""
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Test Mode            ║")
     print("╚══════════════════════════════════════╝")
@@ -839,14 +901,14 @@ def cmd_test(args):
     print(f"  n={n}, t1={t1}, t2={t2}, hash={hash_mode}")
     
     import random
-    random.seed(42)
+    rng = random.Random(42)
     orig = os.urandom
-    os.urandom = lambda nb: random.randbytes(nb)
-    
-    builder = QSBScriptBuilder(n, t1s, t1b, t2s, t2b, hash_mode=hash_mode)
-    builder.generate_keys()
-    
-    os.urandom = orig
+    try:
+        os.urandom = rng.randbytes
+        builder = QSBScriptBuilder(n, t1s, t1b, t2s, t2b, hash_mode=hash_mode)
+        builder.generate_keys()
+    finally:
+        os.urandom = orig
     
     # Generate sig nonces
     sigs = []
@@ -864,13 +926,11 @@ def cmd_test(args):
     
     # Build test transaction
     fake_txid = b'\x01' * 32
-    # Transaction structure: helper input at index 0, QSB at index 1, 1 output
-    # This enables SIGHASH_SINGLE bug (z=1) for dummy sigs at input 1
-    QSB_IDX = 1
+    # Match cmd_assemble: one QSB input, no outputs. Search and assembly
+    # must hash the same transaction. The outpoint is deliberately fictitious.
+    QSB_IDX = 0
     tx = Transaction(version=1, locktime=0)
-    tx.add_input(TxIn(b'\x00' * 32, 0, b'', 0xfffffffe))   # helper at index 0
-    tx.add_input(TxIn(fake_txid, 0, b'', 0xfffffffe))       # QSB at index 1
-    tx.add_output(TxOut(45000, p2pkh_script('0' * 40)))
+    tx.add_input(TxIn(fake_txid, 0, b'', 0xfffffffe))
     
     # =============================
     # Pinning search (easy mode)
@@ -915,7 +975,7 @@ def cmd_test(args):
     
     if not found_lt:
         print("  Not found in range!")
-        return
+        raise SystemExit(1)
     
     tx.locktime = found_lt
     
@@ -924,6 +984,7 @@ def cmd_test(args):
     # =============================
     
     found_round_indices = []
+    real_der_checks = [bool(is_real_der)]
     for ri in range(2):
         rs = sigs[ri + 1]
         sig_nonce = rs['sig']
@@ -960,6 +1021,7 @@ def cmd_test(args):
             
             if ph_der or (ph[0] >> 4) == 3:
                 found_combo = list(combo)
+                real_der_checks.append(bool(ph_der))
                 print(f"  Found! indices={found_combo}, hash={b2h(ph)} (hc={ph_hc})")
                 break
             
@@ -969,11 +1031,26 @@ def cmd_test(args):
         
         if not found_combo:
             print(f"  Not found! (searched {count})")
-            return
+            raise SystemExit(1)
         found_round_indices.append(found_combo)
     
-    print(f"\n  ✓ All phases found solutions!")
+    print(f"\n  Search demo: all phases found candidates.")
     print(f"  Locktime: {found_lt}")
+
+    result = {
+        'demo': 'passed',
+        'scope': 'small-parameter search demo with a relaxed acceptance condition',
+        'hash_mode': hash_mode,
+        'puzzle_der_valid': real_der_checks,
+        'assembly': 'skipped',
+        'assembly_reason': 'one or more candidates only satisfy the relaxed demo condition',
+        'bitcoin_core': 'not_run',
+        'full_qsb_validation': False,
+    }
+    if not all(real_der_checks):
+        print('  SKIP strict assembly: relaxed candidates are not valid puzzle solutions.')
+        print('  NOT RUN: Bitcoin Core and full QSB transaction validation.')
+        return result
     
     # Now test assembly
     print(f"\n  --- Testing Assembly ---")
@@ -994,21 +1071,30 @@ def cmd_test(args):
     with open(STATE_FILE, 'w') as f:
         json.dump(test_state, f, indent=2)
     
-    # Create a mock args object for assembly
-    class MockArgs:
-        pass
-    asm_args = MockArgs()
+    asm_args = argparse.Namespace()
     asm_args.locktime = found_lt
+    asm_args.sequence = tx.inputs[QSB_IDX].sequence
+    asm_args.version = tx.version
     asm_args.round1 = ','.join(str(i) for i in found_round_indices[0])
     asm_args.round2 = ','.join(str(i) for i in found_round_indices[1])
     asm_args.funding_txid = '01' * 32
     asm_args.funding_vout = 0
     asm_args.funding_value = 50000
     asm_args.dest_address = '00' * 20
+    asm_args.research_invalid_template = True  # Disposable local test, never broadcast.
     
     cmd_assemble(asm_args)
-    
-    print(f"\n  ✓ Full pipeline test complete!")
+    # A returned call alone is not evidence that the assembler wrote its output.
+    with open('qsb_raw_tx.hex') as f:
+        if not bytes.fromhex(f.read().strip()):
+            raise RuntimeError('Assembly did not produce transaction bytes')
+    with open('qsb_solution.json') as f:
+        json.load(f)
+    result['assembly'] = 'passed'
+    result['assembly_reason'] = 'assembler produced artifacts; consensus validity is not checked'
+    print('  Assembly produced artifacts in the disposable demo directory.')
+    print('  NOT RUN: Bitcoin Core and full QSB transaction validation.')
+    return result
 
 
 # ============================================================
@@ -1017,6 +1103,7 @@ def cmd_test(args):
 
 def cmd_fund(args):
     """Create an unsigned funding transaction that sends to the bare QSB script output."""
+    require_research_template(args)
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Create Funding Tx    ║")
     print("╚══════════════════════════════════════╝")
@@ -1111,7 +1198,10 @@ def main():
     p_asm.add_argument('--funding-value', type=int, required=True)
     
     # Test
-    p_test = sub.add_parser('test')
+    p_test = sub.add_parser('test', help='isolated search demo, not full consensus validation')
+    p_test.add_argument('--json', action='store_true', help='emit the demo coverage summary as JSON')
+    p_test.add_argument('--require-assembly', action='store_true',
+                        help='exit 2 if strict assembly is skipped; does not require Core validation')
     
     # Fund — create unsigned funding transaction
     p_fund = sub.add_parser('fund')
@@ -1121,6 +1211,10 @@ def main():
     p_fund.add_argument('--qsb-value', type=int, required=True, help='Amount to send to QSB output (sats)')
     p_fund.add_argument('--change-address', required=True, help='Change address (hex pubkey hash, 20 bytes)')
     
+    for research_parser in (p_export, p_asm, p_fund):
+        research_parser.add_argument('--research-invalid-template', action='store_true',
+                                     help='local research only: permit the known consensus-invalid zero-output spending template')
+
     args = parser.parse_args()
     
     if args.command == 'setup':
