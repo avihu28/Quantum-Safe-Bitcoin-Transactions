@@ -148,6 +148,36 @@ constitute the spending witness. Regenerate them with `pipeline/qsb_pipeline.py`
 
 ## Status
 
+### Local tooling checks and their limits
+
+Run `python3 pipeline/verify_tooling.py` for a JSON report. It checks demo file
+isolation, assembly failure exit codes, demo status, verifier process handling,
+and the existing CPU test. Unit tests that use controlled test doubles are
+identified in their files; those are not cryptographic validation.
+
+`python3 pipeline/qsb_pipeline.py test --json` runs an isolated small-parameter
+search demonstration. Its relaxed acceptance rule normally finds candidates
+that cannot satisfy the strict assembler. Such assembly is explicitly skipped;
+`--require-assembly` makes that skip exit with code 2. Passing this demonstration
+never means a complete QSB transaction has been validated.
+
+To run the existing Core script-input check, build `verifier/` and set
+`QSB_VERIFY` to the `qsb_verify` executable, or place it on PATH. The test also
+checks `verifier/target/release/qsb_verify`. It exits 77 when the default
+dependency is unavailable, and 1 on configuration errors or rejected results.
+`python3 pipeline/verify_tooling.py --require-core` exits 2 if that check is
+skipped. A failure in any executed check exits 1.
+
+The Core test replaces three puzzle checks and verifies one script input; it
+does not validate a complete unmodified QSB transaction, all its inputs, its
+UTXO linkage, relay eligibility, or post-quantum security. The JSON report
+keeps full QSB validation marked as not run. No network or wallet operations
+are needed for these local checks.
+
+The demo temporarily changes the process working directory and random-byte
+source. They are restored even on exceptions, but `cmd_test` is intended for
+the single-process CLI, not concurrent in-process use.
+
 This is a work in progress. The current implementation covers:
 
 - ✅ **Paper**: Full technical description of the QSB scheme

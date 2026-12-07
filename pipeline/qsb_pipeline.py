@@ -23,7 +23,7 @@ Usage:
   python3 qsb_pipeline.py setup [--seed SEED] [--config A]
   python3 qsb_pipeline.py export --funding-txid <txid> --funding-vout <n> --funding-value <sats> --dest-address <addr>
   python3 qsb_pipeline.py assemble --locktime <lt> --round1 <i0,i1,...,i8> --round2 <i0,i1,...,i8>
-  python3 qsb_pipeline.py test    # End-to-end test with easy mode
+  python3 qsb_pipeline.py test    # Isolated search demo; reports skipped checks
 """
 
 import os
@@ -33,6 +33,9 @@ import struct
 import hashlib
 import argparse
 import time
+import tempfile
+import contextlib
+import io
 from itertools import combinations
 
 # Local imports
@@ -623,8 +626,7 @@ def cmd_assemble(args):
     if hash_mode not in ('ripemd160', 'sha256'):
         print(f"  ERROR: assemble supports single-hash locks only (ripemd160, sha256); "
               f"hash_mode={hash_mode!r} is not consensus-corrected.")
-        return
-    
+        raise SystemExit(1)
     locktime = args.locktime
     sequence = args.sequence
     r1_indices = sorted([int(x) for x in args.round1.split(',')])
@@ -675,7 +677,7 @@ def cmd_assemble(args):
     if found is None:
         print(f"    ERROR: could not recover pinning key_nonce "
               f"(no recovered key solves the {hash_mode} puzzle)!")
-        return
+        raise SystemExit(1)
     key_nonce_pin, sig_puzzle_pin, flag, plus_n = found
     print(f"    key_nonce: {b2h(key_nonce_pin)[:16]}... "
           f"(flag={flag}, {_r_label(plus_n)}, {hash_mode})")
@@ -686,7 +688,7 @@ def cmd_assemble(args):
     sp_r, sp_s = parse_der(sig_puzzle_pin)
     if sp_r is None:
         print("    ERROR: sig_puzzle not valid DER!")
-        return
+        raise SystemExit(1)
     
     sp_sighash_type = sig_puzzle_pin[-1]
     print(f"    sig_puzzle sighash_type: 0x{sp_sighash_type:02x}")
@@ -703,7 +705,7 @@ def cmd_assemble(args):
     
     if key_puzzle_pin is None:
         print("    ERROR: could not recover pinning key_puzzle!")
-        return
+        raise SystemExit(1)
     
     # Steps 3-6: Digest rounds
     round_results = []
@@ -730,7 +732,7 @@ def cmd_assemble(args):
         if found is None:
             print(f"    ERROR: round {ri+1} key_nonce recovery failed "
                   f"(no recovered key solves the {hash_mode} puzzle)!")
-            return
+            raise SystemExit(1)
         key_nonce_round, sig_puzzle_round, flag, plus_n = found
         print(f"    key_nonce: {b2h(key_nonce_round)[:16]}... "
               f"(flag={flag}, {_r_label(plus_n)}, {hash_mode})")
@@ -740,7 +742,7 @@ def cmd_assemble(args):
         sp_r2, sp_s2 = parse_der(sig_puzzle_round)
         if sp_r2 is None:
             print(f"    ERROR: round {ri+1} sig_puzzle not valid DER!")
-            return
+            raise SystemExit(1)
         
         sp_ht = sig_puzzle_round[-1]
         print(f"    sig_puzzle sighash_type: 0x{sp_ht:02x}")
@@ -754,7 +756,7 @@ def cmd_assemble(args):
             break
         if key_puzzle_round is None:
             print(f"    ERROR: round {ri+1} key_puzzle recovery failed!")
-            return
+            raise SystemExit(1)
 
         # Recover dummy pubkeys via the SIGHASH_SINGLE bug. Bitcoin Core's bug
         # value is 2**248 (uint256::ONE's little-endian bytes read big-endian by
@@ -767,11 +769,11 @@ def cmd_assemble(args):
             dr, ds_val = parse_der(ds_bytes)
             if dr is None:
                 print(f"    ERROR: dummy sig {idx} not valid DER!")
-                return
+                raise SystemExit(1)
             dpk = next(recover_pubkeys(dr, ds_val, SIGHASH_SINGLE_BUG_Z), None)
             if dpk is None:
                 print(f"    ERROR: failed to recover dummy pubkey for idx {idx}!")
-                return
+                raise SystemExit(1)
             dummy_pubkeys.append(dpk[0])
         
         signed_indices = indices[:ts]
@@ -854,7 +856,25 @@ def cmd_assemble(args):
 # ============================================================
 
 def cmd_test(args):
-    """End-to-end test with small params and easy mode"""
+    """Run an isolated search demo, explicitly reporting verification limits."""
+    original_cwd = os.getcwd()
+    output = io.StringIO() if getattr(args, 'json', False) else sys.stdout
+    with tempfile.TemporaryDirectory(prefix='qsb-test-') as workdir:
+        try:
+            os.chdir(workdir)
+            with contextlib.redirect_stdout(output):
+                result = _cmd_test(args)
+        finally:
+            os.chdir(original_cwd)
+    if getattr(args, 'json', False):
+        print(json.dumps(result, sort_keys=True))
+    if getattr(args, 'require_assembly', False) and result['assembly'] != 'passed':
+        raise SystemExit(2)
+    return result
+
+
+def _cmd_test(args):
+    """Exercise small-parameter search without claiming consensus validation."""
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Test Mode            ║")
     print("╚══════════════════════════════════════╝")
@@ -867,14 +887,14 @@ def cmd_test(args):
     print(f"  n={n}, t1={t1}, t2={t2}, hash={hash_mode}")
     
     import random
-    random.seed(42)
+    rng = random.Random(42)
     orig = os.urandom
-    os.urandom = lambda nb: random.randbytes(nb)
-    
-    builder = QSBScriptBuilder(n, t1s, t1b, t2s, t2b, hash_mode=hash_mode)
-    builder.generate_keys()
-    
-    os.urandom = orig
+    try:
+        os.urandom = rng.randbytes
+        builder = QSBScriptBuilder(n, t1s, t1b, t2s, t2b, hash_mode=hash_mode)
+        builder.generate_keys()
+    finally:
+        os.urandom = orig
     
     # Generate sig nonces
     sigs = []
@@ -892,13 +912,11 @@ def cmd_test(args):
     
     # Build test transaction
     fake_txid = b'\x01' * 32
-    # Transaction structure: helper input at index 0, QSB at index 1, 1 output
-    # This enables SIGHASH_SINGLE bug (z=1) for dummy sigs at input 1
-    QSB_IDX = 1
+    # Match cmd_assemble: one QSB input, no outputs. Search and assembly
+    # must hash the same transaction. The outpoint is deliberately fictitious.
+    QSB_IDX = 0
     tx = Transaction(version=1, locktime=0)
-    tx.add_input(TxIn(b'\x00' * 32, 0, b'', 0xfffffffe))   # helper at index 0
-    tx.add_input(TxIn(fake_txid, 0, b'', 0xfffffffe))       # QSB at index 1
-    tx.add_output(TxOut(45000, p2pkh_script('0' * 40)))
+    tx.add_input(TxIn(fake_txid, 0, b'', 0xfffffffe))
     
     # =============================
     # Pinning search (easy mode)
@@ -943,7 +961,7 @@ def cmd_test(args):
     
     if not found_lt:
         print("  Not found in range!")
-        return
+        raise SystemExit(1)
     
     tx.locktime = found_lt
     
@@ -952,6 +970,7 @@ def cmd_test(args):
     # =============================
     
     found_round_indices = []
+    real_der_checks = [bool(is_real_der)]
     for ri in range(2):
         rs = sigs[ri + 1]
         sig_nonce = rs['sig']
@@ -988,6 +1007,7 @@ def cmd_test(args):
             
             if ph_der or (ph[0] >> 4) == 3:
                 found_combo = list(combo)
+                real_der_checks.append(bool(ph_der))
                 print(f"  Found! indices={found_combo}, hash={b2h(ph)} (hc={ph_hc})")
                 break
             
@@ -997,11 +1017,26 @@ def cmd_test(args):
         
         if not found_combo:
             print(f"  Not found! (searched {count})")
-            return
+            raise SystemExit(1)
         found_round_indices.append(found_combo)
     
-    print(f"\n  ✓ All phases found solutions!")
+    print(f"\n  Search demo: all phases found candidates.")
     print(f"  Locktime: {found_lt}")
+
+    result = {
+        'demo': 'passed',
+        'scope': 'small-parameter search demo with a relaxed acceptance condition',
+        'hash_mode': hash_mode,
+        'puzzle_der_valid': real_der_checks,
+        'assembly': 'skipped',
+        'assembly_reason': 'one or more candidates only satisfy the relaxed demo condition',
+        'bitcoin_core': 'not_run',
+        'full_qsb_validation': False,
+    }
+    if not all(real_der_checks):
+        print('  SKIP strict assembly: relaxed candidates are not valid puzzle solutions.')
+        print('  NOT RUN: Bitcoin Core and full QSB transaction validation.')
+        return result
     
     # Now test assembly
     print(f"\n  --- Testing Assembly ---")
@@ -1022,11 +1057,10 @@ def cmd_test(args):
     with open(STATE_FILE, 'w') as f:
         json.dump(test_state, f, indent=2)
     
-    # Create a mock args object for assembly
-    class MockArgs:
-        pass
-    asm_args = MockArgs()
+    asm_args = argparse.Namespace()
     asm_args.locktime = found_lt
+    asm_args.sequence = tx.inputs[QSB_IDX].sequence
+    asm_args.version = tx.version
     asm_args.round1 = ','.join(str(i) for i in found_round_indices[0])
     asm_args.round2 = ','.join(str(i) for i in found_round_indices[1])
     asm_args.funding_txid = '01' * 32
@@ -1035,8 +1069,17 @@ def cmd_test(args):
     asm_args.dest_address = '00' * 20
     
     cmd_assemble(asm_args)
-    
-    print(f"\n  ✓ Full pipeline test complete!")
+    # A returned call alone is not evidence that the assembler wrote its output.
+    with open('qsb_raw_tx.hex') as f:
+        if not bytes.fromhex(f.read().strip()):
+            raise RuntimeError('Assembly did not produce transaction bytes')
+    with open('qsb_solution.json') as f:
+        json.load(f)
+    result['assembly'] = 'passed'
+    result['assembly_reason'] = 'assembler produced artifacts; consensus validity is not checked'
+    print('  Assembly produced artifacts in the disposable demo directory.')
+    print('  NOT RUN: Bitcoin Core and full QSB transaction validation.')
+    return result
 
 
 # ============================================================
@@ -1139,7 +1182,10 @@ def main():
     p_asm.add_argument('--funding-value', type=int, required=True)
     
     # Test
-    p_test = sub.add_parser('test')
+    p_test = sub.add_parser('test', help='isolated search demo, not full consensus validation')
+    p_test.add_argument('--json', action='store_true', help='emit the demo coverage summary as JSON')
+    p_test.add_argument('--require-assembly', action='store_true',
+                        help='exit 2 if strict assembly is skipped; does not require Core validation')
     
     # Fund — create unsigned funding transaction
     p_fund = sub.add_parser('fund')
