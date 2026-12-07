@@ -139,6 +139,7 @@ def main():
 
     # --- DIAGNOSTIC 1: my own interpreter on the SAME relaxed lock ---
     def di(x):
+        if len(x) > 4: raise ValueError('script number overflow')
         if not x: return 0
         v=int.from_bytes(x,'little')
         if x[-1]&0x80: v&=(1<<(8*len(x)))-1-(0x80<<(8*(len(x)-1))); v=-v

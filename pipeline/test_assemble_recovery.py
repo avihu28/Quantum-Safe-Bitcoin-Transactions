@@ -175,6 +175,7 @@ def tokens(sc):
         elif 0x51 <= op <= 0x60: yield ('p', bytes([op - 0x50])); i += 1
         else: yield ('o', op); i += 1
 def dec_num(x):
+    if len(x) > 4: raise ValueError('script number overflow')
     if not x: return 0
     v = int.from_bytes(x, 'little')
     if x[-1] & 0x80: v &= (1 << (8*len(x))) - 1 - (0x80 << (8*(len(x)-1))); v = -v
