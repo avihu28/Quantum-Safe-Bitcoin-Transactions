@@ -2,6 +2,18 @@
 
 A quantum-safe Bitcoin transaction scheme using only existing consensus rules.
 
+**Pipeline limitation:** the current `pipeline/qsb_pipeline.py` spending template has one
+input and zero outputs. Bitcoin Core rejects that layout with `bad-txns-vout-empty`,
+independently of script results. `fund`, `export`, and `assemble` now exit 2 before
+reading state or creating artifacts unless explicitly given `--research-invalid-template`.
+That option is for local research only; it does not make the transaction valid. The
+assembler no longer prints broadcast instructions and marks its solution JSON as
+consensus-invalid. A valid layout must preserve the SIGHASH_SINGLE out-of-range
+condition while having at least one output, and requires corresponding changes to
+input indexing, funding, GPU preimages, and assembly. The separate public signed
+transaction fixture already has two inputs and one output; it is not produced by
+this zero-output template.
+
 📄 **Paper**: [Quantum-Safe Bitcoin Transactions Without Softforks](https://github.com/avihu28/Quantum-Safe-Bitcoin-Transactions/blob/main/paper/QSB.pdf)
 
 ## Overview

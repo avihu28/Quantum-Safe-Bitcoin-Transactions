@@ -9,7 +9,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent
-TESTS = ['test_test_isolation', 'test_assemble_exit_status',
+TESTS = ['test_test_isolation', 'test_assemble_exit_status', 'test_template_gate',
          'test_demo_status', 'test_verification_adapter', 'test_verification_gates']
 
 

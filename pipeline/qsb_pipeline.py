@@ -309,7 +309,20 @@ def cmd_setup(args):
 # Phase 2: Export GPU params
 # ============================================================
 
+def require_research_template(args):
+    """The current one-input/zero-output template is consensus-invalid."""
+    reason = ('The current spending template has zero outputs. Bitcoin Core rejects it '
+              'with bad-txns-vout-empty even if its scripts pass.')
+    if not getattr(args, 'research_invalid_template', False):
+        print('ERROR: ' + reason, file=sys.stderr)
+        print('Use --research-invalid-template only for local research; '
+              'do not fund or broadcast this template.', file=sys.stderr)
+        raise SystemExit(2)
+    print('RESEARCH ONLY: ' + reason, file=sys.stderr)
+
+
 def cmd_export(args):
+    require_research_template(args)
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Phase 2: Export       ║")
     print("╚══════════════════════════════════════╝")
@@ -612,6 +625,7 @@ def parse_der(sig_bytes):
 
 
 def cmd_assemble(args):
+    require_research_template(args)
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Phase 4: Assemble    ║")
     print("╚══════════════════════════════════════╝")
@@ -828,6 +842,9 @@ def cmd_assemble(args):
     print(f"    Saved to qsb_raw_tx.hex")
     
     solution = {
+        'consensus_valid': False,
+        'consensus_rejection': 'bad-txns-vout-empty',
+        'research_invalid_template': True,
         'locktime': locktime,
         'sequence': sequence,
         'pin_key_nonce': b2h(key_nonce_pin),
@@ -844,11 +861,8 @@ def cmd_assemble(args):
         json.dump(solution, f, indent=2)
     print(f"    Solution saved to qsb_solution.json")
     
-    print(f"\n  ✓ Spending transaction assembled!")
-    print(f"    Submit via Slipstream:")
-    print(f"    curl -X POST https://slipstream.mara.com/api/transactions \\")
-    print(f"      -H 'Content-Type: application/json' \\")
-    print(f"      -d '{{\"tx_hex\":\"'$(cat qsb_raw_tx.hex)'\"}}'")
+    print('\n  Research artifact assembled; NOT a consensus-valid transaction.')
+    print('  Bitcoin Core rejects zero outputs (bad-txns-vout-empty). Do not broadcast.')
 
 
 # ============================================================
@@ -1067,6 +1081,7 @@ def _cmd_test(args):
     asm_args.funding_vout = 0
     asm_args.funding_value = 50000
     asm_args.dest_address = '00' * 20
+    asm_args.research_invalid_template = True  # Disposable local test, never broadcast.
     
     cmd_assemble(asm_args)
     # A returned call alone is not evidence that the assembler wrote its output.
@@ -1088,6 +1103,7 @@ def _cmd_test(args):
 
 def cmd_fund(args):
     """Create an unsigned funding transaction that sends to the bare QSB script output."""
+    require_research_template(args)
     print("╔══════════════════════════════════════╗")
     print("║  QSB Pipeline — Create Funding Tx    ║")
     print("╚══════════════════════════════════════╝")
@@ -1195,6 +1211,10 @@ def main():
     p_fund.add_argument('--qsb-value', type=int, required=True, help='Amount to send to QSB output (sats)')
     p_fund.add_argument('--change-address', required=True, help='Change address (hex pubkey hash, 20 bytes)')
     
+    for research_parser in (p_export, p_asm, p_fund):
+        research_parser.add_argument('--research-invalid-template', action='store_true',
+                                     help='local research only: permit the known consensus-invalid zero-output spending template')
+
     args = parser.parse_args()
     
     if args.command == 'setup':

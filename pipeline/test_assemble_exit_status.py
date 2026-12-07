@@ -37,7 +37,7 @@ class AssembleExitStatusTests(unittest.TestCase):
                 (directory / name).write_bytes(value)
 
             result = self.run_cli(
-                directory, "assemble", "--locktime", "0",
+                directory, "assemble", "--research-invalid-template", "--locktime", "0",
                 "--sequence", "4294967294", "--version", "1",
                 "--round1", "0,1", "--round2", "0,1",
                 "--funding-txid", "01" * 32, "--funding-vout", "0",

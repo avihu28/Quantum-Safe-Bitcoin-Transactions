@@ -225,7 +225,7 @@ def run_end_to_end(config, puzzle_r):
 
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
-            qp.cmd_assemble(types.SimpleNamespace(
+            qp.cmd_assemble(types.SimpleNamespace(research_invalid_template=True,
                 locktime=LT, sequence=SEQ, version=1, funding_txid=TXID,
                 funding_vout=0, funding_value=100000,
                 round1=','.join(map(str, subs[0])), round2=','.join(map(str, subs[1]))))
