@@ -14,6 +14,20 @@ input indexing, funding, GPU preimages, and assembly. The separate public signed
 transaction fixture already has two inputs and one output; it is not produced by
 this zero-output template.
 
+**Historical fixture limitation:** the published `transactions/qsb_funding_signed.hex`
+output 0 contains an older locking script. At byte offset 4773 its first-round
+`OP_ROLL` consumes the number 301, although 302 constants were pushed above the
+witness. It therefore selects a fixed 20-byte commitment; `OP_MIN` at offset
+4777 cannot parse that as a Script number (maximum 4 bytes). This failure is
+independent of the supplied witness. The matching public spending fixture is
+not a valid end-to-end example and must not be used as evidence of success.
+The current model-based builder already uses the correct depth (302 for n=150,
+282 for n=140); that correction predates this tooling PR. Regression coverage
+now preserves this property, and all three local diagnostic interpreters reject
+oversized numeric operands like Core does. These checks do not repair an existing
+funding transaction's immutable output script. A new complete example requires
+a corrected funding script and freshly solved transaction-bound puzzles.
+
 📄 **Paper**: [Quantum-Safe Bitcoin Transactions Without Softforks](https://github.com/avihu28/Quantum-Safe-Bitcoin-Transactions/blob/main/paper/QSB.pdf)
 
 ## Overview
