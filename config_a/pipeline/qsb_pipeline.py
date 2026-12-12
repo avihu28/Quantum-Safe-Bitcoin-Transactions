@@ -599,10 +599,10 @@ def cmd_export(args):
     builder.dummy_sigs = [
         [h2b(s) for s in state['dummy_sigs'][r]] for r in range(2)
     ]
-    # Rebuild the subscripts to determine offsets in the canonical layout
-    pin_sub = builder.build_pinning_script(pin_sig)
-    r1_sub = builder.build_round_script(0, h2b(state['round_sigs'][0]['sig']))
-    r2_sub = builder.build_round_script(1, h2b(state['round_sigs'][1]['sig']))
+    # Rebuild the canonical sections using the shared stack model so offsets
+    # match full_script (round 2's OP_ROLL depths include round 1's leftovers).
+    pin_sub, r1_sub, r2_sub = builder.build_full_script_sections(
+        pin_sig, h2b(state['round_sigs'][0]['sig']), h2b(state['round_sigs'][1]['sig']))
     # Sanity: concatenation must equal full_script
     assert pin_sub + r1_sub + r2_sub == full_script, \
         "Builder subscripts do not reassemble to full_script — layout drift"
