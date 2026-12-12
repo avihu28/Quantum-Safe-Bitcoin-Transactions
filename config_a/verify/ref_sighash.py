@@ -63,9 +63,11 @@ def legacy_sighash(tx_version, tx_inputs, tx_outputs, tx_locktime,
     anyone_can_pay = (sighash_type & SIGHASH_ANYONECANPAY) != 0
 
     # ---- SIGHASH_SINGLE bug ----
-    # If SIGHASH_SINGLE and input_idx >= len(outputs), z = 1.
+    # If SIGHASH_SINGLE and input_idx >= len(outputs), Bitcoin Core returns
+    # uint256::ONE (0x01 followed by 31 0x00 bytes in little-endian), which
+    # secp256k1 interprets as big-endian scalar 2**248.
     if base_type == SIGHASH_SINGLE and input_idx >= len(tx_outputs):
-        return (1).to_bytes(32, 'big')
+        return (1 << 248).to_bytes(32, 'big')
 
     # Build the transaction-to-be-hashed
     # Strip scriptSigs from all inputs except input_idx (which gets scriptCode)
@@ -92,7 +94,7 @@ def legacy_sighash(tx_version, tx_inputs, tx_outputs, tx_locktime,
         # Only include output at input_idx; blank out earlier outputs
         if input_idx >= len(tx_outputs):
             # Should have been caught above, but be safe
-            return (1).to_bytes(32, 'big')
+            return (1 << 248).to_bytes(32, 'big')
         out_outputs = []
         for i in range(input_idx + 1):
             if i == input_idx:
@@ -130,5 +132,5 @@ if __name__ == '__main__':
 
     # SIGHASH_SINGLE with no outputs
     z_sb = legacy_sighash(2, inputs, [], 0, 0, scriptCode, 0x03)
-    print(f"Test 2 SIGHASH_SINGLE no-outs: {z_sb.hex()} (expect 01 * 31 + 01)")
+    print(f"Test 2 SIGHASH_SINGLE no-outs: {z_sb.hex()} (expect 01 + 00 * 31)")
     print(f"  match z=1: {z_sb == bytes.fromhex('00' * 31 + '01')}")

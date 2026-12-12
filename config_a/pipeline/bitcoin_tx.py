@@ -771,28 +771,36 @@ class QSBScriptBuilder:
         
         return script
     
-    def build_full_script(self, pin_sig, round1_sig, round2_sig):
-        """Build the complete locking script. Single-hash modes thread a shared
-        stack model so round 2's OP_ROLL positions account for what round 1 leaves
-        on the stack (the cross-round drift the legacy path missed)."""
+    def build_full_script_sections(self, pin_sig, round1_sig, round2_sig):
+        """Build the complete locking script as (pin_sub, r1_sub, r2_sub).
+        Single-hash modes thread a shared stack model so round 2's OP_ROLL
+        positions account for what round 1 leaves on the stack (the cross-round
+        drift the legacy path missed)."""
         if self.hash_mode in ('ripemd160', 'sha256'):
             m = _StackModel()
             # full witness (bottom..top): round-2 block, round-1 block, pin kp, kn
             self._seed_witness(m, 1)
             self._seed_witness(m, 0)
             m.push(('pin_kp',)); m.push(('pin_kn',))
-            script = bytearray(self.build_pinning_script(pin_sig))
+            pin_sub = self.build_pinning_script(pin_sig)
             self._model_pinning(m)
-            s0, _ = self._emit_round(m, 0, round1_sig, self._canonical_subset(0),
-                                     terminal=False)
-            s1, _ = self._emit_round(m, 1, round2_sig, self._canonical_subset(1),
-                                     terminal=True)
-            return bytes(script) + s0 + s1
+            r1_sub, _ = self._emit_round(m, 0, round1_sig, self._canonical_subset(0),
+                                         terminal=False)
+            r2_sub, _ = self._emit_round(m, 1, round2_sig, self._canonical_subset(1),
+                                         terminal=True)
+            return pin_sub, r1_sub, r2_sub
         # sha256_double: legacy concatenation (not consensus-corrected)
-        script = self.build_pinning_script(pin_sig)
-        script += self.build_round_script(0, round1_sig)
-        script += self.build_round_script(1, round2_sig)
-        return script
+        pin_sub = self.build_pinning_script(pin_sig)
+        r1_sub = self.build_round_script(0, round1_sig)
+        r2_sub = self.build_round_script(1, round2_sig)
+        return pin_sub, r1_sub, r2_sub
+
+    def build_full_script(self, pin_sig, round1_sig, round2_sig):
+        """Build the complete locking script. Single-hash modes thread a shared
+        stack model so round 2's OP_ROLL positions account for what round 1 leaves
+        on the stack (the cross-round drift the legacy path missed)."""
+        pin_sub, r1_sub, r2_sub = self.build_full_script_sections(pin_sig, round1_sig, round2_sig)
+        return pin_sub + r1_sub + r2_sub
     
     @staticmethod
     def count_opcodes(script):

@@ -422,6 +422,49 @@ def test_der_edge_cases(tr):
                  f"expected={expected} emu={emu} prod={prod}")
 
 
+def test_regression_fixes(tr):
+    tr.section("Test 10: Regression checks (sections, SIGHASH_SINGLE, ecdsa_recover bounds)")
+    # 1. build_full_script_sections reassembles to build_full_script
+    for hm in ['sha256', 'ripemd160']:
+        b = QSBScriptBuilder(150, 8, 1, 7, 2, hash_mode=hm)
+        b.generate_keys()
+        dummy_sig = b'\x30\x06\x02\x01\x01\x02\x01\x01\x01'
+        p_sub, r1_sub, r2_sub = b.build_full_script_sections(dummy_sig, dummy_sig, dummy_sig)
+        full = b.build_full_script(dummy_sig, dummy_sig, dummy_sig)
+        tr.check(f"  {hm}: sections concat == build_full_script",
+                 p_sub + r1_sub + r2_sub == full,
+                 f"len concat={len(p_sub + r1_sub + r2_sub)} vs full={len(full)}")
+        tr.check(f"  {hm}: r2_sub accounts for r1 leftovers (!= isolated build_round_script)",
+                 r2_sub != b.build_round_script(1, dummy_sig))
+
+    # 2. SIGHASH_SINGLE out-of-range bug: uint256::ONE = 2**248
+    tx = Transaction(version=1, locktime=0)
+    tx.add_input(TxIn(b'\x11' * 32, 0, b'', 0xffffffff))
+    tx.add_input(TxIn(b'\x22' * 32, 0, b'', 0xffffffff))
+    tx.add_output(TxOut(1000, b'\x51'))  # only 1 output, so input_idx=1 is out of range
+    for sht in (0x03, 0x83):
+        z_prod = tx.sighash(1, b'\x51', sighash_type=sht)
+        z_ref = int.from_bytes(
+            legacy_sighash(
+                1,
+                [(b'\x11' * 32, 0, b'', 0xffffffff), (b'\x22' * 32, 0, b'', 0xffffffff)],
+                [(1000, b'\x51')],
+                0, 1, b'\x51', sht,
+            ),
+            'big',
+        )
+        tr.check(f"  SIGHASH_SINGLE (0x{sht:02x}) bug returns 1<<248",
+                 z_prod == (1 << 248) and z_ref == (1 << 248),
+                 f"prod={hex(z_prod)} ref={hex(z_ref)}")
+
+    # 3. ecdsa_recover rejects out-of-range / zero r and s
+    tr.check("  ecdsa_recover rejects r=0", ecdsa_recover(0, 1, 1, 0) is None)
+    tr.check("  ecdsa_recover rejects r=N", ecdsa_recover(CURVE_N, 1, 1, 0) is None)
+    tr.check("  ecdsa_recover rejects r=P", ecdsa_recover(CURVE_P, 1, 1, 0) is None)
+    tr.check("  ecdsa_recover rejects s=0", ecdsa_recover(1, 0, 1, 0) is None)
+    tr.check("  ecdsa_recover rejects s=N", ecdsa_recover(1, CURVE_N, 1, 0) is None)
+
+
 # =====================================================================
 # Main
 # =====================================================================
@@ -438,6 +481,7 @@ def main():
         test_script_structure,
         test_der_edge_cases,
         test_emulator_vs_pipeline,
+        test_regression_fixes,
     ]
     for fn in tests:
         try:

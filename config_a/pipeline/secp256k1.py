@@ -138,6 +138,8 @@ def ecdsa_recover(r, s, z, recovery_flag=0):
     recovery_flag: 0 or 1 (selects y parity of R)
     Returns the public key point or None.
     """
+    if r <= 0 or r >= P or r % N == 0 or s <= 0 or s >= N:
+        return None
     # Reconstruct R from r
     x = r
     # y^2 = x^3 + 7
